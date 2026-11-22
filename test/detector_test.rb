@@ -166,4 +166,16 @@ class DetectorTest < Minitest::Test
       assert_equal "jpg", @detector.detect(path).id
     end
   end
+
+  def test_deeply_nested_yaml_does_not_crash_the_detector
+    depth = 2000
+    text = ("[" * depth) + ("]" * depth)
+
+    Dir.mktmpdir("cvt-deep") do |dir|
+      path = File.join(dir, "deep")
+      File.binwrite(path, text)
+      result = @detector.detect(path)
+      assert_kind_of Cvt::Detector::Result, result
+    end
+  end
 end

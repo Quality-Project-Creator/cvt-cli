@@ -323,7 +323,7 @@ module Cvt
       document_marker = text.start_with?("---")
       structure = begin
         Psych.safe_load(text, permitted_classes: [Date, Time], aliases: true)
-      rescue StandardError
+      rescue StandardError, SystemStackError
         nil
       end
       return 0.96 if document_marker && (structure.is_a?(Hash) || structure.is_a?(Array))

@@ -38,7 +38,7 @@ module Cvt
       Cvt::Adapters::Data.convert(input, output, options)
     rescue Cvt::Error
       raise
-    rescue StandardError => e
+    rescue StandardError, SystemStackError => e
       raise Cvt::Errors.build(
         "conversion_failed",
         "Data conversion failed: #{e.message.to_s.lines.first.to_s.strip}",
