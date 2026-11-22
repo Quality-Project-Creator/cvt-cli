@@ -27,6 +27,9 @@ module Cvt
       DEFAULT_MAX_SIZE = 1024**3
       DEFAULT_ROOT = "rows"
       DEFAULT_ENCODING = "UTF-8"
+      MAX_YAML_DEPTH = 1000
+      MAX_YAML_EXPANSION_RATIO = 100
+      MIN_YAML_EXPANSION_BYTES = 32 * 1024 * 1024
       TOML_ESCAPES = {
         "\\" => "\\\\", "\"" => "\\\"", "\b" => "\\b", "\t" => "\\t",
         "\n" => "\\n", "\f" => "\\f", "\r" => "\\r"
@@ -249,13 +252,41 @@ module Cvt
         table = CSV.parse(content, headers: true, col_sep: separator, row_sep: :auto,
                                    skip_blanks: true)
         table.map do |row|
-          values = stringify_keys(row.to_h)
+          values = row_to_hash(row)
           values.each { |key, value| values[key] = "" if value.nil? }
           values
         end
       rescue CSV::MalformedCSVError => e
         raise conversion_error("Invalid CSV: #{first_line(e.message)}",
                                hint: "Check quoting and the --delimiter option.")
+      end
+
+      # CSV::Row#to_h keeps the first value of a repeated header and drops the
+      # values that do not fit the header row, so the columns are rebuilt
+      # here: every field of the row keeps a name of its own.
+      def row_to_hash(row)
+        headers = row.headers
+        fields = row.fields
+        values = {}
+        headers.each_with_index do |header, index|
+          values[unique_key(values, header, index)] = fields[index]
+        end
+        fields.each_with_index do |value, index|
+          next if index < headers.length
+
+          values[unique_key(values, nil, index)] = value
+        end
+        values
+      end
+
+      def unique_key(values, header, index)
+        name = header.to_s
+        name = "column#{index + 1}" if name.empty?
+        return name unless values.key?(name)
+
+        suffix = 2
+        suffix += 1 while values.key?("#{name}_#{suffix}")
+        "#{name}_#{suffix}"
       end
 
       def parse_json(content)
@@ -274,19 +305,101 @@ module Cvt
       end
 
       def parse_yaml_value(content)
-        ensure_single_yaml_document!(content)
-        Psych.safe_load(content, permitted_classes: [Date, Time], aliases: true)
+        documents = parse_yaml_documents(content)
+        ensure_single_yaml_document!(documents)
+        depth, aliased = yaml_shape(documents)
+        ensure_yaml_depth_within_limit!(depth)
+        value = Psych.safe_load(content, permitted_classes: [Date, Time], aliases: true)
+        ensure_yaml_expansion_within_limit!(value, content.bytesize) if aliased
+        value
       rescue Psych::Exception => e
         raise conversion_error("Invalid YAML: #{first_line(e.message)}",
                                hint: "Use a single YAML document with plain mappings or sequences.")
+      rescue SystemStackError
+        raise conversion_error("YAML input is nested too deeply",
+                               hint: "Reduce the nesting depth of the YAML document.")
       end
 
-      def ensure_single_yaml_document!(content)
-        documents = Psych.parse_stream(content).children
+      def parse_yaml_documents(content)
+        Psych.parse_stream(content).children
+      end
+
+      def ensure_single_yaml_document!(documents)
         return if documents.size <= 1
 
         raise conversion_error("YAML input contains multiple documents",
                                hint: "Keep exactly one YAML document per file.")
+      end
+
+      # Psych loads a document with one Ruby frame per nesting level, so a
+      # deeply nested document overflows the stack instead of failing. The
+      # depth is measured on the parsed tree, which is built without
+      # recursion.
+      def ensure_yaml_depth_within_limit!(depth)
+        return if depth <= MAX_YAML_DEPTH
+
+        raise conversion_error("YAML input is nested #{depth} levels deep, above the " \
+                               "#{MAX_YAML_DEPTH} level limit",
+                               hint: "Flatten the YAML document before converting.")
+      end
+
+      # Depth of the parsed tree and whether it uses aliases, measured
+      # without recursion.
+      def yaml_shape(documents)
+        deepest = 0
+        aliased = false
+        stack = documents.map { |document| [document, 1] }
+        until stack.empty?
+          node, depth = stack.pop
+          deepest = depth if depth > deepest
+          aliased = true if node.is_a?(Psych::Nodes::Alias)
+          children = node.respond_to?(:children) ? node.children : nil
+          next unless children
+
+          children.each { |child| stack.push([child, depth + 1]) }
+        end
+        [deepest, aliased]
+      end
+
+      # A YAML alias bomb ("billion laughs") expands a tiny document into a
+      # huge tree when it is written out. The expanded size is estimated
+      # here, before any writer walks the shared structure.
+      def ensure_yaml_expansion_within_limit!(value, input_bytes)
+        size = expanded_size(value, {}, {})
+        limit = [MIN_YAML_EXPANSION_BYTES, input_bytes * MAX_YAML_EXPANSION_RATIO].max
+        return if size <= limit
+
+        raise conversion_error("YAML anchors expand to #{size} bytes, above the #{limit} byte limit",
+                               hint: "Remove the YAML aliases or split the document.")
+      end
+
+      # Size of the tree as a writer sees it: an anchor referenced twice is
+      # written twice. A self-referencing anchor stops at the cycle, which
+      # the writer rejects separately.
+      def expanded_size(value, memo, active)
+        case value
+        when Hash, Array
+          id = value.object_id
+          return memo[id] if memo.key?(id)
+          return 0 if active[id]
+
+          active[id] = true
+          size = 2
+          if value.is_a?(Hash)
+            value.each do |key, child|
+              size += expanded_size(key, memo, active) + expanded_size(child, memo, active)
+            end
+          else
+            value.each { |child| size += expanded_size(child, memo, active) }
+          end
+          active.delete(id)
+          memo[id] = size
+          size
+        when String
+          value.bytesize
+        else
+          1
+        end
       end
 
       def parse_toml(content, options)
@@ -476,12 +589,29 @@ module Cvt
         return "" if rows.empty?
 
         header = header_for(rows)
-        lines = [CSV.generate_line(header, col_sep: separator, row_sep: "\n")]
+        lines = [CSV.generate_line(header.map { |name| escape_formula(name) },
+                                   col_sep: separator, row_sep: "\n")]
         rows.each do |row|
-          lines << CSV.generate_line(header.map { |key| cell(row[key]) },
+          lines << CSV.generate_line(header.map { |key| escape_formula(cell(row[key])) },
                                      col_sep: separator, row_sep: "\n")
         end
         lines.join
+      end
+
+      # Spreadsheets evaluate a cell that starts with "=", "+", "-" or "@" as
+      # a formula, which turns converted data into code that runs when the
+      # file is opened. Such text is written with a leading quote so it
+      # stays text (CWE-1236, CSV injection).
+      FORMULA_PREFIX = /\A[=+\-@\t\r]/
+      PLAIN_NUMBER = /\A[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\z/
+
+      def escape_formula(value)
+        return value unless value.is_a?(String)
+        return value unless value.match?(FORMULA_PREFIX)
+        return value if value.match?(PLAIN_NUMBER)
+        return value if value.start_with?("'")
+
+        "'#{value}"
       end
 
       def serialize_jsonl(rows)

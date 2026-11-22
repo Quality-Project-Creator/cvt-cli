@@ -78,6 +78,33 @@ class DataTest < Minitest::Test
     refute_includes output, "\r\n"
   end
 
+  def test_csv_keeps_duplicate_and_overflow_columns
+    output, = convert("csv", "json", "name,name\nWidget,Gadget\n")
+    rows = JSON.parse(output)
+
+    assert_equal %w[name name_2], rows.first.keys
+    assert_equal "Widget", rows.first["name"]
+    assert_equal "Gadget", rows.first["name_2"]
+
+    output, = convert("csv", "json", "a,b\n1,2,3,4\n")
+    rows = JSON.parse(output)
+
+    assert_equal %w[a b column3 column4], rows.first.keys
+    assert_equal %w[1 2 3 4], rows.first.values
+  end
+
+  def test_csv_escapes_formula_like_values
+    output, = convert("csv", "json", "name,payload\nWidget,=cmd|'/c calc'!A1\n")
+    rows = JSON.parse(output)
+    assert_equal "=cmd|'/c calc'!A1", rows.first["payload"]
+
+    csv, = convert("json", "csv", JSON.generate([{ "payload" => "=cmd|'/c calc'!A1" }]))
+    assert_equal "payload\n'=cmd|'/c calc'!A1\n", csv
+
+    csv, = convert("json", "csv", JSON.generate([{ "qty" => -5 }, { "qty" => "+3" }]))
+    assert_equal "qty\n-5\n+3\n", csv
+  end
+
   def test_csv_to_tsv_and_tab_delimiter
     tsv, = convert("csv", "tsv", "name,qty\nWidget,3\n")
     assert_equal "name\tqty\nWidget\t3\n", tsv
@@ -267,6 +294,35 @@ class DataTest < Minitest::Test
     yaml = "---\n- name: x\n  meta: &meta\n    self: *meta\n"
     error = assert_conversion_error("yaml", "json", yaml)
     assert_match(/circular reference/, error.message)
+  end
+
+  def test_yaml_alias_bomb_is_rejected_before_it_is_expanded
+    yaml = +""
+    9.times do |level|
+      items = level.zero? ? Array.new(9, '"lol"') : Array.new(9, "*a#{level}")
+      yaml << "a#{level + 1}: &a#{level + 1} [#{items.join(',')}]\n"
+    end
+
+    error = assert_conversion_error("yaml", "json", yaml)
+    assert_match(/expand/, error.message)
+    assert_conversion_error("yaml", "yaml", yaml)
+  end
+
+  def test_yaml_anchors_are_still_shared_and_expanded
+    yaml = "---\nbase: &base\n  a: 1\ncopy: *base\nother: *base\n"
+    output, = convert("yaml", "json", yaml)
+
+    assert_equal({ "base" => { "a" => 1 }, "copy" => { "a" => 1 }, "other" => { "a" => 1 } },
+                 JSON.parse(output))
+  end
+
+  def test_yaml_nested_too_deeply_is_rejected
+    depth = 1200
+    yaml = (1..depth).map { |level| "#{'  ' * (level - 1)}k#{level}:" }.join("\n") +
+           "\n#{'  ' * depth}v: 1\n"
+
+    error = assert_conversion_error("yaml", "json", yaml)
+    assert_match(/nested/, error.message)
   end
 
   def test_jsonl_requires_objects_and_handles_streaming_layout
