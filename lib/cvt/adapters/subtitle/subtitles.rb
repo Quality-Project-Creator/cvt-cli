@@ -304,7 +304,7 @@ module Cvt
             sequence: position + 1,
             start_time: cue.start_ms / 1000.0,
             end_time: cue.end_ms / 1000.0,
-            text: cue.text.split("\n")
+            text: cue_lines(cue.text)
           )
         end
         "#{document}\n"
@@ -312,9 +312,15 @@ module Cvt
 
       def write_vtt(cues)
         body = cues.map do |cue|
-          "#{vtt_time(cue.start_ms)} --> #{vtt_time(cue.end_ms)}\n#{cue.text}\n"
+          "#{vtt_time(cue.start_ms)} --> #{vtt_time(cue.end_ms)}\n#{cue_lines(cue.text).join("\n")}\n"
         end.join("\n")
         "WEBVTT\n\n#{body}"
+      end
+
+      # An empty line ends an SRT or VTT cue, so it cannot be written inside
+      # one.
+      def cue_lines(text)
+        text.to_s.split("\n").reject { |line| line.strip.empty? }
       end
 
       def write_ass(cues)

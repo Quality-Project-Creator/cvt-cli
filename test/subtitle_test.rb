@@ -144,6 +144,25 @@ class SubtitleTest < Minitest::Test
     assert warnings.any? { |warning| warning["code"] == "style_loss" }
   end
 
+  def test_blank_lines_in_a_cue_do_not_break_the_written_file
+    ass = <<~ASS
+      [Script Info]
+      ScriptType: v4.00+
+
+      [Events]
+      Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+      Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Hello\\N\\NWorld
+    ASS
+
+    srt, = convert("ass", "srt", ass)
+    assert_equal "1\n00:00:01,000 --> 00:00:03,000\nHello\nWorld\n\n", srt
+    assert_equal "Hello\nWorld", convert("srt", "vtt", srt)[0].split("\n")[3..4].join("\n")
+
+    vtt, = convert("ass", "vtt", ass)
+    assert_includes vtt, "00:00:01.000 --> 00:00:03.000\nHello\nWorld"
+    refute_includes vtt, "Hello\n\nWorld"
+  end
+
   def test_bom_is_tolerated
     output, = convert("srt", "vtt", "\uFEFF#{SRT_SAMPLE}")
     assert output.start_with?("WEBVTT")
