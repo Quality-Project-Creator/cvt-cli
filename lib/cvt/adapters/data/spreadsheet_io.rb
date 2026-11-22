@@ -72,14 +72,17 @@ module Cvt
           ensure_caxlsx!
           Data.validate_rows!(rows)
           package = Axlsx::Package.new
+          # Text that looks like a formula must stay text in the workbook.
+          package.workbook.escape_formulas = true
           header = Data.header_for(rows)
           package.workbook.add_worksheet(name: "Sheet1") do |sheet|
             unless header.empty?
               bold = package.workbook.styles.add_style(b: true)
-              sheet.add_row(header, style: bold)
+              sheet.add_row(header, types: string_types(header), style: bold)
             end
             rows.each do |row|
-              sheet.add_row(header.map { |key| cell_for_xlsx(row[key]) })
+              values = header.map { |key| cell_for_xlsx(row[key]) }
+              sheet.add_row(values, types: string_types(values))
             end
             sheet.column_widths(*column_widths(header, rows)) unless header.empty?
           end
@@ -129,7 +132,9 @@ module Cvt
 
           (2..last_row).map do |number|
             values = Array(sheet.row(number))
-            headers.each_with_index.to_h { |header, index| [header, cell_value(values[index])] }
+            headers.each_with_index.each_with_object({}) do |(header, index), row|
+              row[Data.unique_key(row, header, index)] = cell_value(values[index])
+            end
           end
         end
 
@@ -148,6 +153,13 @@ module Cvt
           else
             value.respond_to?(:iso8601) ? Data.iso8601(value) : value.to_s
           end
+        end
+
+        # caxlsx guesses the cell type from the Ruby value, so a text such
+        # as "007" would be written as the number 7. Text cells are pinned
+        # to the string type to keep the value as it was read.
+        def string_types(values)
+          values.map { |value| value.is_a?(String) ? :string : nil }
         end
 
         def column_widths(header, rows)

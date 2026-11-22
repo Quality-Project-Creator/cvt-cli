@@ -148,7 +148,7 @@ class SpreadsheetTest < Minitest::Test
     reader = Roo::Spreadsheet.open(xlsx)
     assert_equal ["Sheet1"], reader.sheets
     assert_equal %w[name qty], reader.sheet(0).row(1)
-    assert_equal ["widget", 3], reader.sheet(0).row(2)
+    assert_equal ["widget", "3"], reader.sheet(0).row(2)
     assert_equal 3, reader.sheet(0).last_row
 
     Zip::File.open(xlsx) do |zip|
@@ -160,6 +160,32 @@ class SpreadsheetTest < Minitest::Test
 
     csv, = convert(xlsx, "xlsx", "csv")
     assert_equal "name,qty\nwidget,3\ngadget,2\n", File.read(csv)
+  end
+
+  def test_csv_to_xlsx_keeps_numeric_looking_text
+    source = File.join(@dir, "codes.csv")
+    File.write(source, "code,qty\n007,3\n")
+    xlsx, = convert(source, "csv", "xlsx")
+
+    reader = Roo::Spreadsheet.open(xlsx)
+    assert_equal ["007", "3"], reader.sheet(0).row(2)
+  end
+
+  def test_xlsx_to_json_keeps_duplicate_headers
+    package = Axlsx::Package.new
+    package.workbook.add_worksheet(name: "Sheet1") do |sheet|
+      sheet.add_row ["name", "name", "qty"]
+      sheet.add_row ["widget", "gadget", 3]
+    end
+    target = File.join(@dir, "duplicate.xlsx")
+    package.serialize(target)
+
+    json, = convert(target, "xlsx", "json")
+    rows = JSON.parse(File.read(json))
+    assert_equal %w[name name_2 qty], rows.first.keys
+    assert_equal "widget", rows.first["name"]
+    assert_equal "gadget", rows.first["name_2"]
+    assert_equal 3, rows.first["qty"]
   end
 
   def test_every_xlsx_to_data_route
