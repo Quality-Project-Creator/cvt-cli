@@ -80,6 +80,54 @@ class ArchiveTest < Minitest::Test
     target
   end
 
+  # Builds raw TAR headers so the fixtures can carry the metadata headers
+  # (GNU long names, PAX records) that Gem::Package::TarWriter cannot write.
+  def tar_header(name:, typeflag: "0", size: 0, linkname: "")
+    header = "\0" * 512
+    header[0, 100] = name.to_s[0, 100].ljust(100, "\0")
+    header[100, 8] = format("%07o\0", 0o644)
+    header[108, 8] = format("%07o\0", 0)
+    header[116, 8] = format("%07o\0", 0)
+    header[124, 12] = format("%011o\0", size)
+    header[136, 12] = format("%011o\0", 0)
+    header[148, 8] = " " * 8
+    header[156, 1] = typeflag
+    header[157, 100] = linkname.to_s[0, 100].ljust(100, "\0")
+    header[257, 6] = "ustar\0"
+    header[263, 2] = "00"
+    header[265, 32] = "root".ljust(32, "\0")
+    header[297, 32] = "root".ljust(32, "\0")
+    header[148, 8] = format("%06o\0 ", header.bytes.sum)
+    header
+  end
+
+  def tar_archive(entries)
+    body = entries.map do |entry|
+      payload = entry.fetch(:payload, "").b
+      header = tar_header(name: entry.fetch(:name), typeflag: entry.fetch(:typeflag, "0"),
+                          size: entry.fetch(:size, payload.bytesize),
+                          linkname: entry.fetch(:linkname, ""))
+      header + payload + ("\0" * ((512 - (payload.bytesize % 512)) % 512))
+    end.join
+    body + ("\0" * 1024)
+  end
+
+  def pax_record(key, value)
+    body = "#{key}=#{value}\n"
+    length = body.bytesize + 2
+    length = body.bytesize + 1 + length.to_s.bytesize until length == body.bytesize + 1 + length.to_s.bytesize
+    "#{length} #{body}"
+  end
+
+  def overwrite_zip_size(target, size)
+    data = File.binread(target)
+    index = data.index("PK\x01\x02".b)
+    refute_nil index, "the fixture must contain a central directory entry"
+    data[index + 24, 4] = [size].pack("V")
+    File.binwrite(target, data)
+    target
+  end
+
   def zip_entries(source)
     entries = {}
     Zip::File.open(source) do |zip|
@@ -205,6 +253,79 @@ class ArchiveTest < Minitest::Test
     zip = write_zip(path("plain2.zip"), { "file.txt" => "zipdata" })
     plain_tar, = convert("zip", "tar", zip, path("plain2.tar"))
     assert_equal "zipdata", tar_entries(plain_tar).fetch("file.txt").first
+  end
+
+  def test_tar_to_zip_keeps_gnu_long_names
+    long_name = "deep/#{"long/" * 20}file.txt"
+    source = path("gnu.tar")
+    File.binwrite(source, tar_archive([
+      { name: "././@LongLink", typeflag: "L", payload: "#{long_name}\0" },
+      { name: long_name[0, 100], payload: "hello" }
+    ]))
+
+    output, = convert("tar", "zip", source, path("gnu.zip"))
+    assert_equal "hello", zip_entries(output).fetch(long_name)
+  end
+
+  def test_tar_to_zip_keeps_pax_paths
+    long_name = "deep/#{"pax/" * 20}file.txt"
+    source = path("pax.tar")
+    File.binwrite(source, tar_archive([
+      { name: "PaxHeader/deep", typeflag: "x", payload: pax_record("path", long_name) },
+      { name: long_name[0, 100], payload: "hello" }
+    ]))
+
+    output, = convert("tar", "zip", source, path("pax.zip"))
+    assert_equal "hello", zip_entries(output).fetch(long_name)
+  end
+
+  def test_tar_to_zip_resolves_hard_links
+    source = path("hard.tar")
+    File.binwrite(source, tar_archive([
+      { name: "deep/target.txt", payload: "hello" },
+      { name: "link.txt", typeflag: "1", linkname: "deep/target.txt" }
+    ]))
+
+    output, = convert("tar", "zip", source, path("hard.zip"))
+    assert_equal "hello", zip_entries(output).fetch("link.txt")
+  end
+
+  def test_tar_to_zip_resolves_hard_links_with_long_names
+    target = "deep/#{"link/" * 20}target.txt"
+    source = path("hard-long.tar")
+    File.binwrite(source, tar_archive([
+      { name: "././@LongLink", typeflag: "L", payload: "#{target}\0" },
+      { name: target[0, 100], payload: "hello" },
+      { name: "././@LongLink", typeflag: "K", payload: "#{target}\0" },
+      { name: "link.txt", typeflag: "1", linkname: target[0, 100] }
+    ]))
+
+    output, = convert("tar", "zip", source, path("hard-long.zip"))
+    entries = zip_entries(output)
+    assert_equal "hello", entries.fetch(target)
+    assert_equal "hello", entries.fetch("link.txt")
+  end
+
+  def test_tar_member_size_follows_the_copied_bytes
+    source = write_zip(path("liar.zip"), { "a.txt" => "hello" })
+    overwrite_zip_size(source, 200_000_000)
+
+    output, = convert("zip", "tar", source, path("liar.tar"))
+    assert_equal "hello", tar_entries(output).fetch("a.txt").first
+    assert File.size(output) < 100_000, "the member must not be padded to the declared size"
+  end
+
+  def test_max_size_applies_to_the_bytes_that_are_copied
+    source = write_zip(path("small.zip"), { "big.bin" => "x" * 4096 })
+    overwrite_zip_size(source, 16)
+
+    error = assert_raises(Cvt::Error) do
+      convert("zip", "tgz", source, path("small.tar.gz"), "max_size" => 1024)
+    end
+
+    assert_equal "conversion_failed", error.code
+    assert_match(/max-size/, error.message)
+    refute File.exist?(path("small.tar.gz"))
   end
 
   def test_gz_to_xz_when_available

@@ -6,6 +6,7 @@
 
 require "fileutils"
 require "rubygems/package"
+require "tempfile"
 require "zlib"
 require "zip"
 
@@ -26,6 +27,70 @@ module Cvt
       DEFAULT_DIR_MODE = 0o755
 
       Entry = Struct.new(:name, :mode, :mtime, :size, :directory, :io, keyword_init: true)
+
+      # Hard-linked TAR members carry no payload: their content is the
+      # content of the member they point at. The target is looked up in a
+      # second handle on the source archive so the payload can be streamed
+      # into the output instead of being buffered in memory.
+      class TarLinkSource
+        def initialize(path, format, target)
+          @path = path
+          @format = format
+          @target = target
+          @archive = nil
+          @entry = nil
+          @size = 0
+          @closed = false
+        end
+
+        def size
+          locate
+          @size
+        end
+
+        def read(maxlen = nil)
+          locate
+          return nil unless @entry
+
+          chunk = @entry.read(maxlen)
+          close if chunk.nil?
+          chunk
+        end
+
+        def close
+          return if @closed
+
+          @closed = true
+          @archive.close if @archive && !@archive.closed?
+        end
+
+        private
+
+        def locate
+          return if @entry || @closed
+
+          @archive = Archive.open_archive(@path, @format)
+          Archive.each_tar_entry(Gem::Package::TarReader.new(@archive)) do |name, header, entry, _link, size|
+            next unless name == @target && regular_file?(header)
+
+            @entry = entry
+            @size = size
+            break
+          end
+          return if @entry
+
+          close
+          raise Cvt::Errors.build(
+            "conversion_failed",
+            "Unable to resolve hard link target #{@target.inspect}",
+            hint: "The archive does not contain the member the hard link points at."
+          )
+        end
+
+        def regular_file?(header)
+          header.typeflag == "0" || header.typeflag == "\0"
+        end
+      end
 
       # Gem::Package::TarWriter stamps entries with SOURCE_DATE_EPOCH. This
       # subclass keeps the reader/writer pairing but accepts the source mtime.
@@ -74,9 +139,6 @@ module Cvt
               write.call(entry, nil)
             else
               budget = remaining_budget(max_size, copied)
-              if budget && entry.size > budget
-                raise max_size_error(max_size)
-              end
               written = write.call(entry, budget)
               copied += written
               raise max_size_error(max_size) if max_size.positive? && copied > max_size
@@ -112,10 +174,13 @@ module Cvt
               end
             end
           end
-        when "tar"
-          File.open(path, "rb") { |io| read_tar(io, &block) }
-        when "tgz"
-          Zlib::GzipReader.open(path) { |gz| read_tar(gz, &block) }
+        when "tar", "tgz"
+          io = open_archive(path, format)
+          begin
+            read_tar(io, path, format, &block)
+          ensure
+            io.close
+          end
         else
           raise Cvt::Errors.build(
             "unsupported_conversion",
@@ -136,7 +201,7 @@ module Cvt
         case format.to_s
         when "zip"
           Zip::File.open(path, create: true) do |zip|
-            yield lambda { |entry, _budget| write_zip(zip, entry) }
+            yield lambda { |entry, budget| write_zip(zip, entry, budget) }
           end
         when "tar"
           File.open(path, "wb") do |io|
@@ -165,25 +230,102 @@ module Cvt
         end
       end
 
-      def read_tar(io)
-        Gem::Package::TarReader.new(io) do |tar|
-          tar.each do |entry|
-            name = entry.full_name
-            type = entry.header.typeflag
-            if type == "5"
-              yield Entry.new(name: name, mode: entry.header.mode, mtime: time_from(entry.header.mtime),
-                              size: 0, directory: true)
-            elsif type == "0" || type == "\0"
-              yield Entry.new(name: name, mode: entry.header.mode, mtime: time_from(entry.header.mtime),
-                              size: entry.size, directory: false, io: entry)
-            else
-              raise unsafe_error("non-regular TAR entry #{name.inspect} (type #{type.inspect})")
+      def read_tar(io, path, format, &block)
+        each_tar_entry(Gem::Package::TarReader.new(io)) do |name, header, entry, link, size|
+          case header.typeflag
+          when "5"
+            block.call(Entry.new(name: name, mode: header.mode, mtime: time_from(header.mtime),
+                                 size: 0, directory: true))
+          when "0", "\0"
+            block.call(Entry.new(name: name, mode: header.mode, mtime: time_from(header.mtime),
+                                 size: size, directory: false, io: entry))
+          when "1"
+            source = TarLinkSource.new(path, format, link)
+            begin
+              block.call(Entry.new(name: name, mode: header.mode, mtime: time_from(header.mtime),
+                                   size: source.size, directory: false, io: source))
+            ensure
+              source.close
             end
+          else
+            raise unsafe_error("non-regular TAR entry #{name.inspect} (type #{header.typeflag.inspect})")
           end
         end
       end
 
-      def write_zip(zip, entry)
+      # Walks TAR members and yields the metadata the member really carries.
+      # GNU long names ("L"), GNU long link names ("K"), and PAX extended
+      # headers ("x"/"g") hold the member name, link target, and size that
+      # the fixed size header fields cannot store.
+      def each_tar_entry(tar)
+        long_name = nil
+        long_link = nil
+        file_records = {}
+        global_records = {}
+
+        tar.each do |entry|
+          header = entry.header
+          case header.typeflag
+          when "L"
+            long_name = tar_text(entry.read)
+            next
+          when "K"
+            long_link = tar_text(entry.read)
+            next
+          when "x"
+            file_records = parse_pax(entry.read)
+            next
+          when "g"
+            global_records = parse_pax(entry.read)
+            next
+          end
+
+          records = global_records.merge(file_records)
+          name = records["path"] || long_name || entry.full_name
+          link = records["linkpath"] || long_link || header.linkname
+          size = records["size"] ? records["size"].to_i : entry.size
+          long_name = nil
+          long_link = nil
+          file_records = {}
+          yield name, header, entry, link, size
+        end
+      end
+
+      # PAX extended headers store "length key=value" records; the length
+      # prefix keeps values that contain newlines in one piece.
+      def parse_pax(payload)
+        records = {}
+        data = payload.to_s
+        offset = 0
+        while offset < data.length
+          space = data.index(" ", offset)
+          break unless space
+
+          length = data[offset...space].to_i
+          break unless length.positive?
+
+          record = data[offset, length]
+          break unless record
+
+          body = record[(space - offset) + 1..].to_s.sub(/\n\z/, "")
+          key, _, value = body.partition("=")
+          records[key] = value unless key.empty?
+          offset += length
+        end
+        records
+      end
+
+      def tar_text(payload)
+        payload.to_s.delete("\0").sub(/\n\z/, "")
+      end
+
+      def open_archive(path, format)
+        return Zlib::GzipReader.open(path) if format.to_s == "tgz"
+
+        File.open(path, "rb")
+      end
+
+      def write_zip(zip, entry, budget = nil)
         if entry.directory
           zip.mkdir(entry.name, safe_mode(entry.mode, DEFAULT_DIR_MODE))
           return 0
@@ -192,7 +334,7 @@ module Cvt
         bytes = 0
         zip.get_output_stream(entry.name, permissions: safe_mode(entry.mode, DEFAULT_FILE_MODE),
                                               time: entry.mtime || Time.now) do |out|
-          bytes = copy_stream(entry.io, out)
+          bytes = copy_stream(entry.io, out, budget)
         end
         bytes
       end
@@ -203,10 +345,17 @@ module Cvt
           return 0
         end
 
+        # The member size lives in the TAR header, so the payload is staged
+        # first: a source that misreports its size must not produce a member
+        # padded with NUL bytes or sized far beyond the copied data.
         written = 0
-        tar.add_file_simple(entry.name, safe_mode(entry.mode, DEFAULT_FILE_MODE), entry.size,
-                            entry.mtime) do |out|
-          written = copy_stream(entry.io, out, budget)
+        Tempfile.create("cvt-tar") do |staged|
+          written = copy_stream(entry.io, staged, budget)
+          staged.rewind
+          tar.add_file_simple(entry.name, safe_mode(entry.mode, DEFAULT_FILE_MODE), written,
+                              entry.mtime) do |out|
+            copy_stream(staged, out)
+          end
         end
         written
       end
